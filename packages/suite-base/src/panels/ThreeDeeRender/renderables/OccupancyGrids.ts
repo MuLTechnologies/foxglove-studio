@@ -28,7 +28,13 @@ import {
   normalizeInt8Array,
   normalizeTime,
 } from "../normalizeMessages";
-import { ColorRGBA, OccupancyGrid, OCCUPANCY_GRID_DATATYPES } from "../ros";
+import {
+  ColorRGBA,
+  OccupancyGrid,
+  OccupancyGridUpdate,
+  OCCUPANCY_GRID_DATATYPES,
+  OCCUPANCY_GRID_UPDATE_DATATYPES,
+} from "../ros";
 import { BaseSettings } from "../settings";
 import { topicIsConvertibleToSchema } from "../topicIsConvertibleToSchema";
 
@@ -45,6 +51,10 @@ export type LayerSettingsOccupancyGrid = BaseSettings & {
 };
 
 const INVALID_OCCUPANCY_GRID = "INVALID_OCCUPANCY_GRID";
+const INVALID_OCCUPANCY_GRID_UPDATE = "INVALID_OCCUPANCY_GRID_UPDATE";
+
+// map_msgs/OccupancyGridUpdate topics are paired with their grid by this suffix, as in RViz
+const UPDATES_SUFFIX = "_updates";
 
 const DEFAULT_MIN_COLOR = { r: 1, g: 1, b: 1, a: 1 }; // white
 const DEFAULT_MAX_COLOR = { r: 0, g: 0, b: 0, a: 1 }; // black
@@ -72,6 +82,8 @@ export type OccupancyGridUserData = BaseUserData & {
   settings: LayerSettingsOccupancyGrid;
   topic: string;
   occupancyGrid: OccupancyGrid;
+  /** True once occupancyGrid.data is a private copy that updates may write into */
+  dataIsOwned: boolean;
   mesh: THREE.Mesh;
   texture: THREE.DataTexture;
   material: THREE.MeshBasicMaterial;
@@ -102,6 +114,16 @@ export class OccupancyGrids extends SceneExtension<OccupancyGridRenderable> {
         type: "schema",
         schemaNames: OCCUPANCY_GRID_DATATYPES,
         subscription: { handler: this.#handleOccupancyGrid, filterQueue: onlyLastByTopicMessage },
+      },
+      // After the grid subscription so a frame applies its grids first. No filterQueue: every update
+      // covers its own area, so none may be dropped.
+      {
+        type: "schema",
+        schemaNames: OCCUPANCY_GRID_UPDATE_DATATYPES,
+        subscription: {
+          handler: this.#handleOccupancyGridUpdate,
+          shouldSubscribe: this.#shouldSubscribeToUpdates,
+        },
       },
     ];
   }
@@ -263,6 +285,7 @@ export class OccupancyGrids extends SceneExtension<OccupancyGridRenderable> {
         settings,
         topic,
         occupancyGrid,
+        dataIsOwned: false,
         mesh,
         texture,
         material,
@@ -277,12 +300,77 @@ export class OccupancyGrids extends SceneExtension<OccupancyGridRenderable> {
     this.#updateOccupancyGridRenderable(renderable, occupancyGrid, receiveTime);
   };
 
+  #shouldSubscribeToUpdates = (topic: string): boolean => {
+    return (
+      topic.endsWith(UPDATES_SUFFIX) &&
+      this.renderer.config.topics[gridTopicOf(topic)]?.visible === true
+    );
+  };
+
+  #handleOccupancyGridUpdate = (messageEvent: PartialMessageEvent<OccupancyGridUpdate>): void => {
+    const gridTopic = gridTopicOf(messageEvent.topic);
+    const renderable = this.renderables.get(gridTopic);
+    // Before the first full grid there is nothing to apply the update to
+    if (!renderable) {
+      return;
+    }
+    // Older than the current grid, e.g. after a seek: the grid already holds a newer state
+    if (toNanoSec(messageEvent.receiveTime) < renderable.userData.receiveTime) {
+      return;
+    }
+
+    const update = normalizeOccupancyGridUpdate(messageEvent.message);
+    const occupancyGrid = renderable.userData.occupancyGrid;
+    const gridWidth = occupancyGrid.info.width;
+    const gridHeight = occupancyGrid.info.height;
+    const texture = renderable.userData.texture;
+    // The grid itself is invalid; its own error is already reported
+    if (
+      occupancyGrid.data.length !== gridWidth * gridHeight ||
+      texture.image.width !== gridWidth ||
+      texture.image.height !== gridHeight
+    ) {
+      return;
+    }
+
+    if (update.data.length !== update.width * update.height) {
+      const message = `OccupancyGridUpdate on ${messageEvent.topic} data length (${update.data.length}) is not equal to width ${update.width} * height ${update.height}`;
+      invalidOccupancyGridError(this.renderer, renderable, message, INVALID_OCCUPANCY_GRID_UPDATE);
+      return;
+    }
+    if (update.x + update.width > gridWidth || update.y + update.height > gridHeight) {
+      const message = `OccupancyGridUpdate on ${messageEvent.topic} area (x ${update.x}, y ${update.y}, width ${update.width}, height ${update.height}) does not fit the ${gridWidth} x ${gridHeight} grid`;
+      invalidOccupancyGridError(this.renderer, renderable, message, INVALID_OCCUPANCY_GRID_UPDATE);
+      return;
+    }
+    this.renderer.settings.errors.removeFromTopic(gridTopic, INVALID_OCCUPANCY_GRID_UPDATE);
+
+    // The grid data may be a view into the received message, so copy it before writing
+    if (!renderable.userData.dataIsOwned) {
+      occupancyGrid.data = new Int8Array(occupancyGrid.data);
+      renderable.userData.dataIsOwned = true;
+    }
+    const data = occupancyGrid.data as Int8Array;
+    for (let row = 0; row < update.height; row++) {
+      const start = row * update.width;
+      data.set(
+        update.data.subarray(start, start + update.width),
+        (update.y + row) * gridWidth + update.x,
+      );
+    }
+
+    updateTexture(texture, occupancyGrid, renderable.userData.settings, update);
+  };
+
   #updateOccupancyGridRenderable(
     renderable: OccupancyGridRenderable,
     occupancyGrid: OccupancyGrid,
     receiveTime: bigint,
   ): void {
-    renderable.userData.occupancyGrid = occupancyGrid;
+    if (renderable.userData.occupancyGrid !== occupancyGrid) {
+      renderable.userData.occupancyGrid = occupancyGrid;
+      renderable.userData.dataIsOwned = false;
+    }
     renderable.userData.pose = occupancyGrid.info.origin;
     renderable.userData.receiveTime = receiveTime;
     renderable.userData.messageTime = toNanoSec(occupancyGrid.header.stamp);
@@ -324,9 +412,16 @@ function invalidOccupancyGridError(
   renderer: IRenderer,
   renderable: OccupancyGridRenderable,
   message: string,
+  errorId: string = INVALID_OCCUPANCY_GRID,
 ): void {
-  renderer.settings.errors.addToTopic(renderable.userData.topic, INVALID_OCCUPANCY_GRID, message);
+  renderer.settings.errors.addToTopic(renderable.userData.topic, errorId, message);
 }
+
+function gridTopicOf(updatesTopic: string): string {
+  return updatesTopic.slice(0, -UPDATES_SUFFIX.length);
+}
+
+type GridArea = { x: number; y: number; width: number; height: number };
 
 function createTexture(occupancyGrid: OccupancyGrid): THREE.DataTexture {
   const width = occupancyGrid.info.width;
@@ -374,12 +469,20 @@ const tempInvalidColor = { r: 0, g: 0, b: 0, a: 0 };
 const tempMinColor = { r: 0, g: 0, b: 0, a: 0 };
 const tempMaxColor = { r: 0, g: 0, b: 0, a: 0 };
 
+/** Recolors the texture from the grid data, in `area` only when given */
 function updateTexture(
   texture: THREE.DataTexture,
   occupancyGrid: OccupancyGrid,
   settings: LayerSettingsOccupancyGrid,
+  area?: GridArea,
 ): void {
-  const size = occupancyGrid.info.width * occupancyGrid.info.height;
+  const gridWidth = occupancyGrid.info.width;
+  const { x, y, width, height } = area ?? {
+    x: 0,
+    y: 0,
+    width: gridWidth,
+    height: occupancyGrid.info.height,
+  };
   const rgba = texture.image.data;
   stringToRgba(tempMinColor, settings.minColor);
   stringToRgba(tempMaxColor, settings.maxColor);
@@ -392,37 +495,40 @@ function updateTexture(
   srgbToLinearUint8(tempInvalidColor);
 
   const data = occupancyGrid.data;
-  for (let i = 0; i < size; i++) {
-    const value = data[i]! | 0;
-    const offset = i * 4;
-    if (settings.colorMode === "custom") {
-      if (value === -1) {
-        // Unknown (-1)
-        rgba[offset + 0] = tempUnknownColor.r;
-        rgba[offset + 1] = tempUnknownColor.g;
-        rgba[offset + 2] = tempUnknownColor.b;
-        rgba[offset + 3] = tempUnknownColor.a;
-      } else if (value >= 0 && value <= 100) {
-        // Valid [0-100]
-        const frac = value / 100;
+  for (let row = y; row < y + height; row++) {
+    const rowEnd = row * gridWidth + x + width;
+    for (let i = row * gridWidth + x; i < rowEnd; i++) {
+      const value = data[i]! | 0;
+      const offset = i * 4;
+      if (settings.colorMode === "custom") {
+        if (value === -1) {
+          // Unknown (-1)
+          rgba[offset + 0] = tempUnknownColor.r;
+          rgba[offset + 1] = tempUnknownColor.g;
+          rgba[offset + 2] = tempUnknownColor.b;
+          rgba[offset + 3] = tempUnknownColor.a;
+        } else if (value >= 0 && value <= 100) {
+          // Valid [0-100]
+          const frac = value / 100;
 
-        rgba[offset + 0] = tempMinColor.r + (tempMaxColor.r - tempMinColor.r) * frac;
-        rgba[offset + 1] = tempMinColor.g + (tempMaxColor.g - tempMinColor.g) * frac;
-        rgba[offset + 2] = tempMinColor.b + (tempMaxColor.b - tempMinColor.b) * frac;
-        rgba[offset + 3] = tempMinColor.a + (tempMaxColor.a - tempMinColor.a) * frac;
+          rgba[offset + 0] = tempMinColor.r + (tempMaxColor.r - tempMinColor.r) * frac;
+          rgba[offset + 1] = tempMinColor.g + (tempMaxColor.g - tempMinColor.g) * frac;
+          rgba[offset + 2] = tempMinColor.b + (tempMaxColor.b - tempMinColor.b) * frac;
+          rgba[offset + 3] = tempMinColor.a + (tempMaxColor.a - tempMinColor.a) * frac;
+        } else {
+          // Invalid (< -1 or > 100)
+          rgba[offset + 0] = tempInvalidColor.r;
+          rgba[offset + 1] = tempInvalidColor.g;
+          rgba[offset + 2] = tempInvalidColor.b;
+          rgba[offset + 3] = tempInvalidColor.a;
+        }
       } else {
-        // Invalid (< -1 or > 100)
-        rgba[offset + 0] = tempInvalidColor.r;
-        rgba[offset + 1] = tempInvalidColor.g;
-        rgba[offset + 2] = tempInvalidColor.b;
-        rgba[offset + 3] = tempInvalidColor.a;
+        paletteColorCached(tempColor, value, settings.colorMode);
+        rgba[offset + 0] = tempColor.r;
+        rgba[offset + 1] = tempColor.g;
+        rgba[offset + 2] = tempColor.b;
+        rgba[offset + 3] = tempColor.a * settings.alpha;
       }
-    } else {
-      paletteColorCached(tempColor, value, settings.colorMode);
-      rgba[offset + 0] = tempColor.r;
-      rgba[offset + 1] = tempColor.g;
-      rgba[offset + 2] = tempColor.b;
-      rgba[offset + 3] = tempColor.a * settings.alpha;
     }
   }
 
@@ -506,6 +612,19 @@ function normalizeOccupancyGrid(message: PartialMessage<OccupancyGrid>): Occupan
       height: info.height ?? 0,
       origin: normalizePose(info.origin),
     },
+    data: normalizeInt8Array(message.data),
+  };
+}
+
+function normalizeOccupancyGridUpdate(
+  message: PartialMessage<OccupancyGridUpdate>,
+): OccupancyGridUpdate & { data: Int8Array } {
+  return {
+    header: normalizeHeader(message.header),
+    x: message.x ?? 0,
+    y: message.y ?? 0,
+    width: message.width ?? 0,
+    height: message.height ?? 0,
     data: normalizeInt8Array(message.data),
   };
 }

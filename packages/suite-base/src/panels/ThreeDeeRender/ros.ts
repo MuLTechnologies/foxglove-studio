@@ -197,6 +197,15 @@ export type OccupancyGrid = {
   data: Int8Array | number[];
 };
 
+export type OccupancyGridUpdate = {
+  header: Header;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  data: Int8Array | number[];
+};
+
 export type PoseStamped = {
   header: Header;
   pose: Pose;
@@ -308,6 +317,9 @@ addRosDataType(MARKER_ARRAY_DATATYPES, "studio_msgs/MarkerArray");
 
 export const OCCUPANCY_GRID_DATATYPES = new Set<string>();
 addRosDataType(OCCUPANCY_GRID_DATATYPES, "nav_msgs/OccupancyGrid");
+
+export const OCCUPANCY_GRID_UPDATE_DATATYPES = new Set<string>();
+addRosDataType(OCCUPANCY_GRID_UPDATE_DATATYPES, "map_msgs/OccupancyGridUpdate");
 
 export const POINTCLOUD_DATATYPES = new Set<string>();
 addRosDataType(POINTCLOUD_DATATYPES, "sensor_msgs/PointCloud2");
